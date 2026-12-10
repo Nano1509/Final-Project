@@ -56,6 +56,16 @@ input[type=text],input[type=number],input[type=url],select{width:100%;padding:8p
 .page-in{padding:5px 8px}
 .spacer{flex:1}
 .empty{text-align:center;color:var(--muted);padding:56px 12px}
+.totals{margin:0;color:var(--muted)}
+.totals b{font:600 20px Georgia,"Times New Roman",serif;color:var(--ink)}
+summary{list-style:none;cursor:pointer}
+summary::-webkit-details-marker{display:none}
+summary h2::before{content:"▸";display:inline-block;width:20px}
+details[open] summary h2::before{content:"▾"}
+summary:hover h2{color:var(--ink)}
+summary:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.backup{justify-content:center;margin-top:32px}
+#msg{text-align:center;font-size:14px;color:var(--muted);min-height:21px}
 #warn{background:var(--chip);border:1px solid var(--danger);color:var(--danger);padding:8px 12px;border-radius:8px;margin:10px 0;font-size:14px}
 #overlay{position:fixed;inset:0;background:rgba(0,0,0,.45);display:flex;align-items:flex-start;justify-content:center;overflow-y:auto;padding:24px 14px;z-index:20}
 #overlay[hidden]{display:none}
@@ -77,7 +87,14 @@ input[type=text],input[type=number],input[type=url],select{width:100%;padding:8p
     <button class="btn primary" id="add">Add book</button>
   </header>
   <div id="warn" hidden>Couldn’t save to this browser. Your changes will be lost when you close the page.</div>
+  <p class="totals" id="totals" hidden></p>
   <div id="list"></div>
+  <div class="row backup">
+    <button class="btn small" id="export">Export books</button>
+    <button class="btn small" id="import">Import books</button>
+    <input type="file" id="import-file" accept=".json,application/json" hidden>
+  </div>
+  <p id="msg" role="status"></p>
 </main>
 
 <div id="overlay" hidden>
@@ -109,6 +126,7 @@ input[type=text],input[type=number],input[type=url],select{width:100%;padding:8p
 
 <script>
 var KEY = "bookTracker.v1";
+var WORDS_PER_PAGE = 275; // an estimate; real books vary
 var CATS = ["Fiction","Non-fiction","Mystery & Thriller","Fantasy","Science Fiction","Romance","Biography","History","Self-help","Business","Science","Other"];
 var STATUSES = ["Reading","Finished","Want to read"];
 var LANGS = ["English","Spanish"];
@@ -116,6 +134,18 @@ var books = [];
 var editingId = null, confirmId = null, coverData = "";
 
 try { books = JSON.parse(localStorage.getItem(KEY) || "[]"); if (!Array.isArray(books)) books = []; } catch (e) { books = []; }
+
+// A finished book counts as fully read, including ones saved before this change.
+function syncFinished(b){ if (b.status === "Finished") b.current = b.total; return b; }
+books.forEach(syncFinished);
+
+var CLOSED_KEY = "bookTracker.closed";
+var closed = {}; // category names the reader has closed
+try { closed = JSON.parse(localStorage.getItem(CLOSED_KEY)) || {}; } catch (e) {}
+function setClosed(cat, isClosed){
+  closed[cat] = isClosed;
+  try { localStorage.setItem(CLOSED_KEY, JSON.stringify(closed)); } catch (e) {}
+}
 
 function $(id){ return document.getElementById(id); }
 function esc(s){ return String(s).replace(/[&<>"']/g, function(c){ return {"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]; }); }
@@ -146,7 +176,15 @@ function card(b){
 }
 function phHtml(title){ return '<div class="cover ph">' + esc((title || "?").charAt(0).toUpperCase()) + '</div>'; }
 
+function renderTotals(){
+  var pages = books.reduce(function(sum, b){ return sum + b.current; }, 0);
+  var words = Math.round(pages * WORDS_PER_PAGE / 100) * 100;
+  $("totals").hidden = !books.length;
+  $("totals").innerHTML = "<b>" + pages.toLocaleString("en-US") + (pages === 1 ? " page" : " pages") + " read</b><br>about " + words.toLocaleString("en-US") + " words";
+}
+
 function render(){
+  renderTotals();
   var el = $("list");
   if (!books.length){ el.innerHTML = '<p class="empty">No books yet. Add your first book to start tracking.</p>'; return; }
   var h = "";
@@ -154,9 +192,12 @@ function render(){
     var g = books.filter(function(b){ return b.category === c; })
       .sort(function(a, b){ return a.title.localeCompare(b.title, undefined, {sensitivity:"base"}); });
     if (!g.length) return;
-    h += "<section><h2>" + esc(c) + "<span>" + g.length + "</span></h2>" + g.map(card).join("") + "</section>";
+    h += '<details data-cat="' + esc(c) + '"' + (closed[c] ? "" : " open") + "><summary><h2>" + esc(c) + "<span>" + g.length + "</span></h2></summary>" + g.map(card).join("") + "</details>";
   });
   el.innerHTML = h;
+  el.querySelectorAll("details").forEach(function(d){
+    d.addEventListener("toggle", function(){ setClosed(d.getAttribute("data-cat"), !d.open); });
+  });
   el.querySelectorAll("img.cover").forEach(function(img){
     img.addEventListener("error", function(){
       var d = document.createElement("div"); d.innerHTML = phHtml(img.alt.replace("Cover of ", ""));
@@ -221,13 +262,65 @@ $("save").addEventListener("click", function(){
     language: $("f-lang").value, status: $("f-status").value, total: total, current: cur,
     cover: coverData || $("f-cover").value.trim()
   };
+  syncFinished(data);
   if (editingId){
     books = books.map(function(b){ return b.id === editingId ? Object.assign({}, b, data) : b; });
   } else {
     data.id = Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
     books.push(data);
   }
+  setClosed(data.category, false); // so the saved book is visible
   persist(); closeForm(); render();
+});
+
+// Imported files are checked before use, so a damaged one can't break the page.
+function cleanBook(x){
+  if (!x || typeof x.title !== "string" || !x.title.trim()) return null;
+  var total = parseInt(x.total, 10);
+  if (!(total >= 1)) return null;
+  function pick(v, list, fallback){ return list.indexOf(v) > -1 ? v : fallback; }
+  return syncFinished({
+    id: /^[a-z0-9]+$/i.test(x.id) ? String(x.id) : Date.now().toString(36) + Math.random().toString(36).slice(2, 6),
+    title: x.title.trim(),
+    author: typeof x.author === "string" ? x.author : "",
+    category: pick(x.category, CATS, "Other"),
+    language: pick(x.language, LANGS, LANGS[0]),
+    status: pick(x.status, STATUSES, STATUSES[2]),
+    total: total,
+    current: Math.min(total, Math.max(0, parseInt(x.current, 10) || 0)),
+    cover: typeof x.cover === "string" ? x.cover : ""
+  });
+}
+// Adds the books that aren't here yet. Books already here are left as they are.
+function importBooks(text){
+  var data;
+  try { data = JSON.parse(text); } catch (e) {}
+  if (!Array.isArray(data)) return "That isn’t a book export file.";
+  var added = 0, skipped = 0;
+  data.forEach(function(x){
+    var b = cleanBook(x);
+    if (!b || books.some(function(o){ return o.id === b.id; })) { skipped++; return; }
+    books.push(b); added++;
+  });
+  persist(); render();
+  return "Added " + added + (added === 1 ? " book." : " books.") + (skipped ? " Skipped " + skipped + " (already here or unreadable)." : "");
+}
+
+$("export").addEventListener("click", function(){
+  if (!books.length){ $("msg").textContent = "There are no books to export yet."; return; }
+  var a = document.createElement("a");
+  a.href = URL.createObjectURL(new Blob([JSON.stringify(books)], {type: "application/json"}));
+  a.download = "my-books.json";
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(function(){ URL.revokeObjectURL(a.href); }, 1000);
+  $("msg").textContent = "Exported " + books.length + (books.length === 1 ? " book" : " books") + " to my-books.json.";
+});
+$("import").addEventListener("click", function(){ $("import-file").click(); });
+$("import-file").addEventListener("change", function(){
+  var input = this, f = input.files[0]; if (!f) return;
+  var r = new FileReader();
+  r.onload = function(){ $("msg").textContent = importBooks(r.result); input.value = ""; };
+  r.readAsText(f);
 });
 
 $("list").addEventListener("click", function(e){
@@ -239,7 +332,11 @@ $("list").addEventListener("click", function(e){
   else if (act === "confirm"){ books = books.filter(function(b){ return b.id !== id; }); confirmId = null; persist(); render(); }
   else if (act === "page"){
     var v = parseInt($("p-" + id).value, 10); if (isNaN(v) || v < 0) v = 0;
-    books = books.map(function(b){ return b.id === id ? Object.assign({}, b, {current: Math.min(v, b.total)}) : b; });
+    books = books.map(function(b){ if (b.id !== id) return b;
+      // Going back to an earlier page means a finished book is being read again.
+      var status = b.status === "Finished" && v < b.total ? "Reading" : b.status;
+      return Object.assign({}, b, {current: Math.min(v, b.total), status: status});
+    });
     persist(); render();
   }
 });
